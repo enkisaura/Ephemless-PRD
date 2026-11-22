@@ -3,37 +3,8 @@ import numpy as np
 import csv
 from scipy.linalg import cho_factor, cho_solve
 
-def vectorize(M:np.ndarray) -> tuple[np.ndarray, float, float]:
-    """
-    Stacks columns one above the other.
-
-    :param M: Matrix to vectorize
-    :return: Vectorized matrix, n (shape[0]), m (shape[1])
-    """
-    return M.flatten(order="F").reshape(-1, 1), M.shape[0], M.shape[1]
-
-
-def reshape(V:np.ndarray, n:float, m:float) -> np.ndarray:
-    """
-    Reshape a vector to a matrix of shape (n, m)
-
-    Inverse of vectorize(): M = reshape(*vectorize(M))
-
-    :param V: Vector to reshape
-    :param n: shape[0]
-    :param m: shape[1]
-    :return: Reshaped matrix
-    """
-    if len(V.shape) == 2:
-        if V.shape[1] > 1:
-            txt = f"Input vector must be 1-dimensional, got {V.shape}"
-            raise ValueError(txt)
-    if V.shape[0] != n*m:
-        txt = f"Input vector length must be {n*m}, got {V.shape[0]}"
-        raise ValueError(txt)
-    return V.reshape((n, m), order="F")
-
-
+######################################### Maths #######################################################################
+#---------------------------------------- Solvers ---------------------------------------------------------------------
 def ols(G:np.ndarray, Y: np.ndarray) -> np.ndarray:
     """
     Y = G @ X
@@ -187,8 +158,7 @@ def wtls_2D(Y:np.ndarray, Q_y:np.ndarray, G:np.ndarray, Q_g:np.ndarray, threshol
 
     return X, Q_x
 
-
-
+#---------------------------------------- Covariance ------------------------------------------------------------------
 def cov_mediane(Q: list|np.ndarray) -> np.ndarray:
     """Q : liste de N matrices de covariance (p, p), une par vecteur ou matrice (N, p, p)"""
     if type(Q) is list:
@@ -210,6 +180,90 @@ def cov_arctan2(a, b, var_a, var_b, cov_ab=0.0):
     return (b**2 * var_a + a**2 * var_b - 2 * a * b * cov_ab) / r2**2
 
 
+######################################### Numpy helpers ###############################################################
+def vectorize(M:np.ndarray) -> tuple[np.ndarray, float, float]:
+    """
+    Stacks columns one above the other.
+
+    :param M: Matrix to vectorize
+    :return: Vectorized matrix, n (shape[0]), m (shape[1])
+    """
+    return M.flatten(order="F").reshape(-1, 1), M.shape[0], M.shape[1]
+
+
+def reshape(V:np.ndarray, n:float, m:float) -> np.ndarray:
+    """
+    Reshape a vector to a matrix of shape (n, m)
+
+    Inverse of vectorize(): M = reshape(*vectorize(M))
+
+    :param V: Vector to reshape
+    :param n: shape[0]
+    :param m: shape[1]
+    :return: Reshaped matrix
+    """
+    if len(V.shape) == 2:
+        if V.shape[1] > 1:
+            txt = f"Input vector must be 1-dimensional, got {V.shape}"
+            raise ValueError(txt)
+    if V.shape[0] != n*m:
+        txt = f"Input vector length must be {n*m}, got {V.shape[0]}"
+        raise ValueError(txt)
+    return V.reshape((n, m), order="F")
+
+
+def Q3_to_Q2(Q3: np.ndarray) -> np.ndarray:
+    """
+    X = [[a_x, a_y, a_z],
+                ...     ,
+         [c_x, c_y, c_z]]
+    Q3(X)[0, :, :] = Q(X[0, :]) = [[var_ax, cov_axy, cov_axz],
+                                   [cov_axy, var_ay, cov_ayz],
+                                   [cov_axz, cov_ayz, var_az]]
+
+    vectorize(X) = [[a_x],
+                    [...],
+                    [c_x],
+                    [a_y],
+                    [...],
+                    [c_y],
+                    [a_z],
+                    [...],
+                    [c_z]]
+    Q2(X) = [[var_ax    , ...   , {cov_axcx}, cov_axy   , ..., {cov_axcy}, cov_axz   , ..., {cov_axcz}],
+             [...       , ...   , ...       , ...       , ...,  ...      , ...       , ..., ...       ],
+             [{cov_axcx}, ...   , var_cx    , {cov_aycx}, ..., cov_cxy   , {cov_azcx}, ..., cov_cxz   ],
+             [cov_axy   , ...   , {cov_aycx}, var_ay    , ..., {cov_aycy}, cov_ayz   , ..., {cov_aycz}],
+             [...       , ...   , ...       , ...       , ...,  ...      , ...       , ..., ...       ],
+             [{cov_axcy}, ...   , cov_cxy   , {cov_aycy}, ..., var_cy    , {cov_azcy}, ..., cov_cyz   ],
+             [cov_axz   , ...   , {cov_azcx}, cov_ayz   , ..., {cov_azcy}, var_az    , ..., {cov_azcz}],
+             [...       , ...   , ...       , ...       , ...,  ...      , ...       , ..., ...       ],
+             [{cov_axcz}, ...   , cov_cxz   , {cov_aycz}, ..., cov_cyz   , {cov_azcz}, ..., var_cz    ]
+             ]
+    :return: Q2
+    """
+    Q3 = np.asarray(Q3, float)
+    N = Q3.shape[0]
+    k = Q3.shape[1]
+    Q2 = np.einsum("icd,ij->cidj", Q3, np.eye(N))  # (k, N, k, N)
+    return Q2.reshape(k * N, k * N)
+
+
+def Q2_to_Q2_transpose(Q2: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """
+    Q2    : (N*k, N*k), covariance de vec(X) = X.ravel(order="F")
+            (ordre [x_1..x_N, y_1..y_N, ...]).
+    shape : (N, k) = X.shape.
+    Retourne la covariance de vec(X.T) = X.ravel(order="C")
+            (ordre [x_1, y_1, ..., x_2, y_2, ...]).
+    """
+    N, k = shape
+    return (Q2.reshape(k, N, k, N)       # [c, i, d, j]
+              .transpose(1, 0, 3, 2)     # [i, c, j, d]
+              .reshape(N * k, N * k))
+
+
+######################################### OS helpers ##################################################################
 def save_dict_to_csv(d: dict, filepath: str):
     with open(filepath, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
