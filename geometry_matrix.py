@@ -297,8 +297,8 @@ def angle_bias_correction(prd: np.ndarray, Q_prd: np.ndarray, g_rover: np.ndarra
         var_cos_a = (var_cos_a1 + var_cos_a2)/4
         var_sin_a = (var_sin_a1 + var_sin_a2)/4
 
-        a = np.arctan2(sin_a, cos_a)
-        var_a = utils.cov_arctan2(sin_a, cos_a, var_sin_a, var_cos_a)
+    a = np.arctan2(sin_a, cos_a)
+    var_a = utils.cov_arctan2(sin_a, cos_a, var_sin_a, var_cos_a)
 
     ## Correct angle bias
     g_rover_x_corrected = - g_rover[:, 0] + cos_a * g_rover[:, 2] - sin_a * g_rover[:, 3]

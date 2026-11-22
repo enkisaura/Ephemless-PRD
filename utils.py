@@ -29,7 +29,7 @@ def reshape(V:np.ndarray, n:float, m:float) -> np.ndarray:
             txt = f"Input vector must be 1-dimensional, got {V.shape}"
             raise ValueError(txt)
     if V.shape[0] != n*m:
-        txt = f"Input vector lenght must be {n*m}, got {V.shape[0]}"
+        txt = f"Input vector length must be {n*m}, got {V.shape[0]}"
         raise ValueError(txt)
     return V.reshape((n, m), order="F")
 
