@@ -39,7 +39,12 @@ def get_obs(rx1_folder_path, rx2_folder_path, obs_file_name:str="obs.rnx", sigma
     else:
         raise ValueError("unknown sensor_filetype")
 
-    return parse.merge(prd_df, sensors_df)
+    df = parse.merge(prd_df, sensors_df)
+
+    df["displacement_m_rx1"] = parse.get_diff(df, by_col="mileage_m_rx1")
+    df["displacement_m_rx2"] = parse.get_diff(df, by_col="mileage_m_rx2")
+
+    return df
 
 
 if __name__ == "__main__":
@@ -70,7 +75,7 @@ if __name__ == "__main__":
 
     # Compute G
     if True:
-        g_df, report = geometry_matrix.compute(obs_df, dt=sample_size, min_sv=4, on_cp=True, sv_model=False, g_norm_tolerance=400)
+        g_df, report = geometry_matrix.compute(obs_df, dt=sample_size, min_sv=4, on_cp=True, sv_model=False, g_norm_tolerance=100)
         g_df.to_csv(f"{pickle_directory}/g_df.csv")
         utils.save_dict_to_csv(report, f"{pickle_directory}/g_df_report.csv")
         # exit()

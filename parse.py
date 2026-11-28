@@ -5,7 +5,7 @@ import numpy as np
 import bits
 import bits_prd
 
-SENSOR_COL_LIST = ["displacement_m_rx1", "displacement_m_rx2",
+SENSOR_COL_LIST = ["mileage_m_rx1", "mileage_m_rx2",
                    "displacement_quant_m_rx1", "displacement_quant_m_rx2",
                    "displacement_scale_rx1", "displacement_scale_rx2",
                    "heading_rad_rx1", "heading_rad_rx2",
@@ -113,8 +113,12 @@ def sensors_from_rmc(rx1_folder_path:str, rx2_folder_path:str, rmc_file_name:str
     sensor_df["displacement_scale_rx2"] = 0
 
     # Compute displacement
-    sensor_df["displacement_m_rx1"] = sensor_df["dt"] * sensor_df["speed_mps_rx1"]
-    sensor_df["displacement_m_rx2"] = sensor_df["dt"] * sensor_df["speed_mps_rx2"]
+    displacement_m_rx1 = sensor_df["dt"] * sensor_df["speed_mps_rx1"]
+    displacement_m_rx2 = sensor_df["dt"] * sensor_df["speed_mps_rx2"]
+
+    # Compute mileage
+    sensor_df["mileage_m_rx1"] = displacement_m_rx1.cumsum()
+    sensor_df["mileage_m_rx2"] = displacement_m_rx2.cumsum()
 
     return sensor_df
 
@@ -122,6 +126,38 @@ def sensors_from_rmc(rx1_folder_path:str, rx2_folder_path:str, rmc_file_name:str
 def sensors_from_md26():
     pass
 
+
+def ground_truth(df: pd.DataFrame, rx1_filepath: str, rx2_filepath: str, dt: int) -> pd.DataFrame:
+    ## Parse NMEA-RMC
+    rx1_gt_pd = bits.utils.fast_parse(rx1_filepath, bits.parse.pvt.rmc)
+    rx2_gt_pd = bits.utils.fast_parse(rx2_filepath, bits.parse.pvt.rmc)
+
+    # Clean
+    df["time"] = pd.to_datetime(df["time"]).astype("datetime64[ns]")
+    rx1_gt_pd["time"] = pd.to_datetime(rx1_gt_pd["time"]).astype("datetime64[ns]")
+    rx2_gt_pd["time"] = pd.to_datetime(rx2_gt_pd["time"]).astype("datetime64[ns]")
+
+    rx1_gt_pd["time"] = rx1_gt_pd["time"] + np.timedelta64(dt, "s")
+    rx2_gt_pd["time"] = rx2_gt_pd["time"] + np.timedelta64(dt, "s")
+
+
+    rx1_gt_pd = rx1_gt_pd.rename(columns={'cog_rad': 'heading_rad_rx1',
+                                                    "x_rx_m": "x_rx1_m_gt", "y_rx_m": "y_rx1_m_gt",
+                                                    "z_rx_m": "z_rx1_m_gt"})
+    rx2_gt_pd = rx2_gt_pd.rename(columns={'cog_rad': 'heading_rad_rx2',
+                                                    "x_rx_m": "x_rx2_m_gt", "y_rx_m": "y_rx2_m_gt",
+                                                    "z_rx_m": "z_rx2_m_gt"})
+
+    df = merge(df, rx1_gt_pd, on_cols=["x_rx1_m_gt", "y_rx1_m_gt", "z_rx1_m_gt", "heading_rad_rx1"])
+    df = merge(df, rx2_gt_pd, on_cols=["x_rx2_m_gt", "y_rx2_m_gt", "z_rx2_m_gt", "heading_rad_rx2"])
+
+    df["heading_rad_gt"] = df["heading_rad_rx1"] - df["heading_rad_rx2"]
+    df["bx_m_gt"] = df["x_rx1_m_gt"] - df["x_rx2_m_gt"]
+    df["by_m_gt"] = df["y_rx1_m_gt"] - df["y_rx2_m_gt"]
+    df["bz_m_gt"] = df["z_rx1_m_gt"] - df["z_rx2_m_gt"]
+    df["baseline_m_gt"] = np.sqrt(df["bx_m_gt"]**2 + df["by_m_gt"]**2 + df["bz_m_gt"]**2)
+
+    return df
 
 def merge(main_df: pd.DataFrame, on_df: pd.DataFrame, on_cols: list=SENSOR_COL_LIST) -> pd.DataFrame:
     """
@@ -151,19 +187,20 @@ def merge(main_df: pd.DataFrame, on_df: pd.DataFrame, on_cols: list=SENSOR_COL_L
     main_df = main_df.dropna(subset=on_cols)
 
     # Add elapsed time since last epoch
-    main_df["dt"] = get_dt(main_df)
+    main_df["dt"] = get_diff(main_df) / np.timedelta64(1, "s")
 
     return main_df
 
 
-def get_dt(df: pd.DataFrame) -> np.ndarray:
+def get_diff(df: pd.DataFrame, by_col:str = "time") -> np.ndarray:
     assert "time" in df.columns, "No time column in dataframe"
+    assert by_col in df.columns, f"No {by_col} column in dataframe"
 
     group_id = (df["time"] != df["time"].shift()).cumsum() # Group by epoch
-    group_time = df.groupby(group_id)["time"].transform("first") # Epoch's time
-    unique_group_times = df.groupby(group_id)["time"].first() # Time list (one per epoch)
+    group_time = df.groupby(group_id)[by_col].transform("first") # Epoch's time
+    unique_group_times = df.groupby(group_id)[by_col].first() # Time list (one per epoch)
     prev_group_time = unique_group_times.shift().reindex(group_id).values # Preceding epoch
-    return (group_time.values - prev_group_time) / np.timedelta64(1, "s")
+    return (group_time.values - prev_group_time)
 
 
 def sample(df:pd.DataFrame, sample_size:int, sample_count:int, dump:int=0) -> pd.DataFrame:

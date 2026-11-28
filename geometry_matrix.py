@@ -8,6 +8,7 @@ import bits
 
 from parse import SENSOR_COL_LIST
 import utils
+from wtls_rot import wtls_rotation
 
 DEFAULT_GNSS_TABLE = {
     "gal": 29.6e6,
@@ -34,7 +35,7 @@ def get_g_rover(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     ## Compute G_rover
     # Get first sensor measurement at each epoch
-    sensor_df = df.groupby("time")[["time", "dt"] + SENSOR_COL_LIST].first()
+    sensor_df = df.groupby("time")[["time", "dt", "displacement_m_rx1", "displacement_m_rx2"] + SENSOR_COL_LIST].first()
 
     # Compute 2D displacement from heading + displacement
     g_rover_df = pd.DataFrame()
@@ -212,6 +213,7 @@ def clock_bias_correction(prd: np.ndarray, var_prd: np.ndarray, g_rover: np.ndar
 
         g_rover_extended, var_g_rover_extended = add_rx_clock_model(g_rover_extended, var_g_rover_extended, elapsed_time)
 
+        #X, Q_x = utils.new_wtls_2D(Y=const_prd, Q_y=const_var_prd, G=g_rover_extended, Q_g=var_g_rover_extended, full_cov=True)
         X, Q_x = utils.wtls_2D(Y=const_prd, Q_y=const_var_prd, G=g_rover_extended, Q_g=var_g_rover_extended)
 
         # Keep only the 3 last values that correspond to relative clock bias
@@ -410,7 +412,7 @@ def quick_solve(prd: np.ndarray, g_rover: np.ndarray, elapsed_time: np.ndarray, 
     return geometry_matrix
 
 
-def compute_window(prd: np.ndarray, var_prd: np.ndarray, g_rover: np.ndarray, var_g_rover: np.ndarray,
+def old_compute_window(prd: np.ndarray, var_prd: np.ndarray, g_rover: np.ndarray, var_g_rover: np.ndarray,
                    elapsed_time: np.ndarray, constellation_table:np.ndarray,
                    gnss_table: dict = DEFAULT_GNSS_TABLE, sv_model: bool = False) -> tuple:
     ## Check inputs
@@ -466,6 +468,46 @@ def compute_window(prd: np.ndarray, var_prd: np.ndarray, g_rover: np.ndarray, va
 
     return (geometry_matrix, Q_geometry_matrix, angle_bias, Q_angle_bias,
             clock_bias_step1, Q_clock_bias_step1, clock_bias_step2, Q_clock_bias_step2)
+
+
+def compute_window(prd: np.ndarray, var_prd: np.ndarray, g_rover: np.ndarray, var_g_rover: np.ndarray,
+                   elapsed_time: np.ndarray, constellation_table:np.ndarray,
+                   gnss_table: dict = DEFAULT_GNSS_TABLE, sv_model: bool = False) -> tuple:
+    ## Check inputs
+    if sv_model and constellation_table is None:
+        raise ValueError("Constellation table must be provided for SV model computation")
+
+    if g_rover.shape[0] < g_rover.shape[1]:
+        txt = f"Not enough measurements, need at least {g_rover.shape[1]}, got {g_rover.shape[0]}"
+        warn(txt)
+        return None
+
+    if g_rover.shape[0] != prd.shape[0]:
+        txt = f"PRD measurements and rover geometry matrix are not the same length ({prd.shape[0]}, {g_rover.shape[0]})"
+        warn(txt)
+        return None
+
+    if sv_model:
+        raise NotImplementedError("SV model not implemented yet")
+
+    result = wtls_rotation(Y=prd, Q_y=var_prd, G=g_rover, Q_g=var_g_rover, T=clock_model(elapsed_time),
+                           rotation_pairs=[((0, 1), (2, 3))], a_sign=-1.0, active_linear=None, a0=None, n_grid=72,
+                           tol=1e-6, max_iterations=50, variance_factor="posterior")
+
+    geometry_matrix = result.phi
+    idx = result.phi_index.flatten(order="F")  # position de vectorize(phi)[m] dans res.cov, -1 si inactif
+    ok = idx >= 0
+    Q_geometry_matrix = np.zeros((idx.size, idx.size))
+    Q_geometry_matrix[np.ix_(ok, ok)] = result.cov[np.ix_(idx[ok], idx[ok])]
+
+    angle_bias = result.a
+    Q_angle_bias = result.var_a
+
+    clock_bias_step = result.b
+    Q_clock_bias_step = result.cov_b
+
+
+    return geometry_matrix, Q_geometry_matrix, angle_bias, Q_angle_bias, clock_bias_step, Q_clock_bias_step
 
 
 def compute(df: pd.DataFrame, dt: float, min_sv: int = 4, on_cp: bool = True, sv_model: bool = True,
@@ -541,28 +583,28 @@ def compute(df: pd.DataFrame, dt: float, min_sv: int = 4, on_cp: bool = True, sv
         elapsed_time_np = bits.convert.time.utc_to_seconds(window_times) / np.timedelta64(1, "s")
 
         # Get rid of outliers
-        outliers_mask = find_outliers(prd=at_epoch_prd_np, g_rover=at_epoch_g_rover_np, elapsed_time=elapsed_time_np,
-                                      constellation_table=constellation_table, gnss_table=gnss_table, sv_model=sv_model,
-                                      tolerance=g_norm_tolerance)
+        if False:
+            outliers_mask = find_outliers(prd=at_epoch_prd_np, g_rover=at_epoch_g_rover_np, elapsed_time=elapsed_time_np,
+                                          constellation_table=constellation_table, gnss_table=gnss_table, sv_model=sv_model,
+                                          tolerance=g_norm_tolerance)
 
-        if outliers_mask.sum() < min_sv:
-            txt = f"Could not compute geometry matrix at {t_start}-{t_end}: too many outliers."
-            report["time"].append(f"{t_start}-{t_end}")
-            report["error"].append("too many outliers")
-            report["txt"].append(txt)
-            warn(txt)
-            continue
+            if outliers_mask.sum() < min_sv:
+                txt = f"Could not compute geometry matrix at {t_start}-{t_end}: too many outliers."
+                report["time"].append(f"{t_start}-{t_end}")
+                report["error"].append("too many outliers")
+                report["txt"].append(txt)
+                warn(txt)
+                continue
 
-        # Delete outliers
-        at_epoch_prd_np = at_epoch_prd_np[:, outliers_mask]
-        at_epoch_var_prd_np = at_epoch_var_prd_np[:, outliers_mask]
-        constellation_table = constellation_table[outliers_mask]
-        sv_list = [x for x, m in zip(sv_list, outliers_mask) if m]
+            # Delete outliers
+            at_epoch_prd_np = at_epoch_prd_np[:, outliers_mask]
+            at_epoch_var_prd_np = at_epoch_var_prd_np[:, outliers_mask]
+            constellation_table = constellation_table[outliers_mask]
+            sv_list = [x for x, m in zip(sv_list, outliers_mask) if m]
 
         # Compute the window
         try:
-            (geometry_matrix, Q_geometry_matrix, angle_bias, Q_angle_bias,
-             clock_bias_step1, Q_clock_bias_step1, clock_bias_step2, Q_clock_bias_step2) = (
+            geometry_matrix, Q_geometry_matrix, angle_bias, Q_angle_bias, clock_bias_step, Q_clock_bias_step = (
                 compute_window(prd=at_epoch_prd_np, var_prd=at_epoch_var_prd_np,
                                g_rover=at_epoch_g_rover_np, var_g_rover=at_epoch_var_g_rover_np,
                                elapsed_time=elapsed_time_np,
@@ -585,24 +627,74 @@ def compute(df: pd.DataFrame, dt: float, min_sv: int = 4, on_cp: bool = True, sv
         valid = col_idx.notna() # Find valid SV
         sv_map_idx = col_idx[valid].astype(int) # Keep only valid SV
 
+        # Compute baseline
+        #at_epoch_sd_np = df.loc[window_map, "sd"].to_numpy().reshape(-1, 1)
+        sd_vals = df.loc[window_map, "sd"].to_numpy()
+        at_epoch_sd_np = sd_vals[np.argsort(sv_map_idx.to_numpy())].reshape(-1, 1)
+        Q_at_epoch_sd_np = np.diag(df.loc[window_map, "sigma_prd"].to_numpy()**2)
+
+        at_epoch_geometry_matrix = np.hstack((geometry_matrix, np.ones(geometry_matrix.shape[0]).reshape(-1, 1)))
+        Q_at_epoch_geometry_matrix = np.hstack((Q_geometry_matrix, np.zeros((Q_geometry_matrix.shape[0], geometry_matrix.shape[0]))))
+        Q_at_epoch_geometry_matrix = np.vstack((Q_at_epoch_geometry_matrix, np.zeros((geometry_matrix.shape[0], Q_at_epoch_geometry_matrix.shape[1]))))
+
+
+        try:
+            at_epoch_baseline_np, at_epoch_Q_baseline_np = utils.old_wtls(at_epoch_sd_np, Q_at_epoch_sd_np,
+                                                                          at_epoch_geometry_matrix,
+                                                                          Q_at_epoch_geometry_matrix)
+            baseline_m = np.sqrt(at_epoch_baseline_np[0, 0]**2 + at_epoch_baseline_np[1, 0])
+        except:
+            print("Could not compute baseline")
+            at_epoch_baseline_np = np.array([[np.nan], [np.nan], [np.nan]])
+            at_epoch_Q_baseline_np = np.diag(at_epoch_baseline_np.ravel())
+        #single_difference = df.loc[window_map, "sd"]
+        #G_local_final = np.hstack((geometry_matrix, np.ones(geometry_matrix.shape[0]).reshape(-1, 1)))
+        #Q_G_local_final = np.hstack((Q_geometry_matrix, np.ones(geometry_matrix.shape[0]).reshape(-1, 1)))
+        #baseline = wtls_partial_eiv(Y=single_difference, Q_y: np.ndarray, G=G_local_final, Q_g: np.ndarray, T: np.ndarray,
+        #active: Optional[np.ndarray] = None,
+        #groups: Optional[np.ndarray] = None, group_design: Optional[np.ndarray] = None,
+        #reference_group = None,
+        #threshold: float = 1e-4, max_iterations: int = 20,
+        #variance_factor: str = "posterior", method: str = "auto",
+        #corrected_cov: Optional[str] = None) -> PartialEIVResult:
+
         # G
         df.loc[window_map, "e_x"] = geometry_matrix[sv_map_idx.to_numpy(), 0]
         df.loc[window_map, "e_y"] = geometry_matrix[sv_map_idx.to_numpy(), 1]
 
         # Q_G
-        df.loc[window_map, "var_e_xx"] = Q_geometry_matrix[sv_map_idx.to_numpy(), 0, 0]
-        df.loc[window_map, "var_e_yy"] = Q_geometry_matrix[sv_map_idx.to_numpy(), 1, 1]
-        df.loc[window_map, "var_e_xy"] = Q_geometry_matrix[sv_map_idx.to_numpy(), 0, 1]
+        #df.loc[window_map, "var_e_xx"] = Q_geometry_matrix[sv_map_idx.to_numpy(), 0, 0]
+        #df.loc[window_map, "var_e_yy"] = Q_geometry_matrix[sv_map_idx.to_numpy(), 1, 1]
+        #df.loc[window_map, "var_e_xy"] = Q_geometry_matrix[sv_map_idx.to_numpy(), 0, 1]
 
         # Clock bias
-        df.loc[window_map, "clock_bias_step1"] = clock_bias_step1[-1, 0]
-        df.loc[window_map, "sigma_clock_bias_step1"] = np.sqrt(Q_clock_bias_step1[-1, -1])
-        df.loc[window_map, "clock_bias_step2"] = clock_bias_step2[-1, 0]
-        df.loc[window_map, "sigma_clock_bias_step2"] = np.sqrt(Q_clock_bias_step2[-1, -1])
+        df.loc[window_map, "b0"] = clock_bias_step[0]
+        df.loc[window_map, "sigma_b0"] = np.sqrt(Q_clock_bias_step[0, 0])
+        df.loc[window_map, "b1"] = clock_bias_step[1]
+        df.loc[window_map, "sigma_b1"] = np.sqrt(Q_clock_bias_step[1, 1])
+        df.loc[window_map, "b2"] = clock_bias_step[2]
+        df.loc[window_map, "sigma_b2"] = np.sqrt(Q_clock_bias_step[2, 2])
+        #df.loc[window_map, "clock_bias_step1"] = clock_bias_step1[-1, 0]
+        #df.loc[window_map, "sigma_clock_bias_step1"] = np.sqrt(Q_clock_bias_step1[-1, -1])
+        #df.loc[window_map, "clock_bias_step2"] = clock_bias_step2[-1, 0]
+        #df.loc[window_map, "sigma_clock_bias_step2"] = np.sqrt(Q_clock_bias_step2[-1, -1])
 
         # Angle bias
         df.loc[window_map, "angle_bias"] = angle_bias
         df.loc[window_map, "sigma_angle_bias"] = np.sqrt(Q_angle_bias)
+
+        # Baseline
+        df.loc[window_map, "baseline_m"] = baseline_m
+        df.loc[window_map, "bx_rx_m"] = at_epoch_baseline_np[0, 0]
+        df.loc[window_map, "by_rx_m"] = at_epoch_baseline_np[1, 0]
+        df.loc[window_map, "bb_rx_m"] = at_epoch_baseline_np[2, 0]
+        df.loc[window_map, "cov_bxx_rx_m"] = at_epoch_Q_baseline_np[0, 0]
+        df.loc[window_map, "cov_byy_rx_m"] = at_epoch_Q_baseline_np[1, 1]
+        df.loc[window_map, "cov_bbb_rx_m"] = at_epoch_Q_baseline_np[2, 2]
+        df.loc[window_map, "cov_bxy_rx_m"] = at_epoch_Q_baseline_np[0, 1]
+        df.loc[window_map, "cov_bxb_rx_m"] = at_epoch_Q_baseline_np[0, 2]
+        df.loc[window_map, "cov_byb_rx_m"] = at_epoch_Q_baseline_np[1, 2]
+
 
     return df, report
 

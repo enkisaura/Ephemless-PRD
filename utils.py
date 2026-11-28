@@ -158,6 +158,172 @@ def wtls_2D(Y:np.ndarray, Q_y:np.ndarray, G:np.ndarray, Q_g:np.ndarray, threshol
 
     return X, Q_x
 
+###################################################################################################################
+
+_VARIANCE_FACTORS = ("posterior", "prior")
+
+
+def new_wtls(Y: np.ndarray, Q_y: np.ndarray, G: np.ndarray, Q_g: np.ndarray,
+         threshold: float = 1e-4, max_iterations: int = 20,
+         return_internals: bool = False):
+    """Q_g : (n, m) variances de chaque élément de G, ou (n*m, n*m) covariance pleine de vec(G).
+
+    return_internals=True renvoie en plus un dict :
+        "x"       : estimé convergé (m,)
+        "A"       : Q_v^{-1} Ĝ N^{-1} (n, m), tel que x̂ - x ≃ A^T v
+        "N_inv"   : N^{-1} (m, m), covariance a priori de x̂
+        "sigma_2" : facteur de variance a posteriori
+    """
+    y = np.asarray(Y, float).ravel()
+    G = np.asarray(G, float)
+    Q_g = np.asarray(Q_g, float)
+    n, m = G.shape
+    diag = Q_g.shape == (n, m)
+    if not diag:
+        Qg4 = Q_g.reshape(m, n, m, n)  # Qg4[j, i, k, l] = Cov(G[i, j], G[l, k])
+
+    def corrections(x):
+        r = y - G @ x
+        if diag:
+            Q = Q_y + np.diag(Q_g @ x ** 2)
+        else:
+            T = np.tensordot(Qg4, x, axes=([2], [0]))  # blocs de Q_g X
+            Q = Q_y + np.tensordot(x, T, axes=1)  # Xᵀ Q_g X
+        cQ = cho_factor(Q)
+        lam = cho_solve(cQ, r)
+        E_g = -Q_g * np.outer(lam, x) if diag else -(T @ lam).T
+        return r, cQ, lam, E_g
+
+    WG = cho_solve(cho_factor(Q_y), G)
+    x = np.linalg.solve(G.T @ WG, WG.T @ y)
+
+    for _ in range(max_iterations):
+        _, cQ, _, E_g = corrections(x)
+        G_hat = G - E_g
+        WG = cho_solve(cQ, G_hat)
+        x_new = np.linalg.solve(G_hat.T @ WG, WG.T @ (y - E_g @ x))
+        converged = np.linalg.norm(x_new - x) < threshold
+        x = x_new
+        if converged:
+            break
+
+    r, cQ, lam, E_g = corrections(x)
+    G_hat = G - E_g
+    QinvG = cho_solve(cQ, G_hat)  # Q_v^{-1} Ĝ
+    N = G_hat.T @ QinvG
+    N_inv = cho_solve(cho_factor(N), np.eye(m))
+    sigma_2 = (r @ lam) / (n - m)
+    Q_x = sigma_2 * N_inv
+
+    x_out = x[:, None] if np.ndim(Y) == 2 else x
+    if not return_internals:
+        return x_out, Q_x
+    internals = {"x": x.copy(), "A": QinvG @ N_inv, "N_inv": N_inv, "sigma_2": float(sigma_2)}
+    return x_out, Q_x, internals
+
+
+def shared_g_term(Q_g: np.ndarray, x_j: np.ndarray, x_k: np.ndarray, n: int, p_s: int) -> np.ndarray:
+    """(x_j^T ⊗ I_n) Q_g (x_k ⊗ I_n) : covariance entre v_j et v_k due aux erreurs de G.
+
+    Q_g ne porte que sur les p_s PREMIÈRES colonnes de G (colonnes partagées) :
+    format (n, p_s) de variances ou (n*p_s, n*p_s) plein, ordre vec (colonne par colonne).
+    Renvoie un vecteur (n,) (diagonale) si Q_g est au format variances, sinon une matrice (n, n).
+    """
+    Q_g = np.asarray(Q_g, float)
+    if Q_g.shape == (n, p_s):
+        return Q_g @ (x_j[:p_s] * x_k[:p_s])
+    if Q_g.shape != (n * p_s, n * p_s):
+        raise ValueError(f"Q_g de forme {Q_g.shape} incompatible avec n={n}, p_s={p_s}")
+    Qg4 = Q_g.reshape(p_s, n, p_s, n)
+    T_k = np.tensordot(Qg4, x_k[:p_s], axes=([2], [0]))  # (p_s, n, n)
+    return np.tensordot(x_j[:p_s], T_k, axes=1)  # (n, n)
+
+
+def wtls_cross_cov(int_j: dict, int_k: dict, Q_g_shared: np.ndarray,
+                   n_shared: int|None = None,
+                   Sigma_jk: np.ndarray|None = None,
+                   params_j=slice(None), params_k=slice(None),
+                   variance_factor: str = "posterior") -> np.ndarray:
+    """Cov(x̂_j[params_j], x̂_k[params_k]) pour deux colonnes estimées SÉPARÉMENT (j ≠ k).
+
+    int_j, int_k : dicts renvoyés par wtls(..., return_internals=True).
+    Q_g_shared   : covariance des erreurs des n_shared colonnes de G communes aux
+                   deux estimations (colonnes de tête), voir `shared_g_term`.
+    n_shared     : nombre de colonnes partagées (None = toutes, même G des deux côtés).
+    Sigma_jk     : Cov(e_j, e_k) entre les mesures (n, n) ; None = mesures indépendantes.
+    variance_factor : "posterior" multiplie par sqrt(σ̂_j² σ̂_k²) (cohérent avec Q_x),
+                      "prior" n'applique aucun facteur (cohérent avec N^{-1}).
+    """
+    if variance_factor not in _VARIANCE_FACTORS:
+        raise ValueError(f"variance_factor doit valoir {_VARIANCE_FACTORS}")
+    A_j = int_j["A"][:, params_j]
+    A_k = int_k["A"][:, params_k]
+    n = A_j.shape[0]
+    p_s = int_j["x"].size if n_shared is None else n_shared
+    C = shared_g_term(Q_g_shared, int_j["x"], int_k["x"], n, p_s)
+    cov = A_j.T @ (C[:, None] * A_k) if C.ndim == 1 else A_j.T @ C @ A_k
+    if Sigma_jk is not None:
+        cov = cov + A_j.T @ Sigma_jk @ A_k
+    if variance_factor == "posterior":
+        cov = cov * np.sqrt(int_j["sigma_2"] * int_k["sigma_2"])
+    return cov
+
+
+def new_wtls_2D(Y: np.ndarray, Q_y: np.ndarray, G: np.ndarray, Q_g: np.ndarray,
+            threshold=1e-4, max_iterations=20, full_cov: bool = True,
+            variance_factor: str = "posterior", return_internals: bool = False):
+    """WTLS colonne par colonne avec une même matrice G bruitée.
+
+    Y est (n, k) : k colonnes estimées séparément ; X renvoyé est (k, m) : X[j] = x̂_j.
+
+    Renvoie (X, Q_x) avec Q_x = Cov(vectorize(X)), de forme (k*m, k*m) :
+        vectorize empile les colonnes de X (ordre "F"), donc
+        X[j, a] est à l'indice j + k*a de vectorize(X), et
+        Q_x[j + k*a, l + k*b] = Cov(X[j, a], X[l, b]).
+    full_cov=True  : inclut les covariances entre colonnes de Y dues à la matrice G commune ;
+    full_cov=False : covariances entre colonnes de Y mises à zéro (hypothèse de l'ancienne version).
+    variance_factor : "posterior" (blocs mis à l'échelle par σ̂_j σ̂_l) ou "prior" (aucun facteur).
+    return_internals=True ajoute en 3e sortie la liste des dicts internes de chaque colonne.
+    Les mesures de colonnes différentes de Y sont supposées indépendantes.
+    """
+    if variance_factor not in _VARIANCE_FACTORS:
+        raise ValueError(f"variance_factor doit valoir {_VARIANCE_FACTORS}")
+    X_list, Q_x_list, int_list = [], [], []
+    for i in range(Y.shape[1]):
+        if Q_y.ndim == 2:  # Q_y contains the variances of Y
+            local_Q_y = np.diag(Q_y[:, i])
+        elif Q_y.ndim == 3:  # Q_y contains the variance-covariances of Y
+            local_Q_y = Q_y[i]
+        else:
+            raise TypeError("Q_y must either be a 2d variance or a 3d variance-covariance matrix.")
+        local_Y = Y[:, i].reshape(-1, 1)
+        local_X, local_Q_x, local_int = new_wtls(Y=local_Y, Q_y=local_Q_y, G=G, Q_g=Q_g,
+                                             threshold=threshold, max_iterations=max_iterations,
+                                             return_internals=True)
+        X_list.append(local_X)
+        Q_x_list.append(local_Q_x)
+        int_list.append(local_int)
+
+    X = np.hstack(X_list).transpose()
+    k, m = X.shape
+
+    # Q_blocks[j, l] = Cov(X[j], X[l]) (m, m)
+    Q_blocks = np.zeros((k, k, m, m))
+    for j in range(k):
+        Q_blocks[j, j] = Q_x_list[j] if variance_factor == "posterior" else int_list[j]["N_inv"]
+        if full_cov:
+            for l in range(j + 1, k):
+                c = wtls_cross_cov(int_list[j], int_list[l], Q_g, variance_factor=variance_factor)
+                Q_blocks[j, l] = c
+                Q_blocks[l, j] = c.T
+
+    # Réordonnancement vers l'ordre de vectorize(X) : indice j + k*a  <->  (a, j)
+    Q_x = Q_blocks.transpose(2, 0, 3, 1).reshape(k * m, k * m)
+
+    if return_internals:
+        return X, Q_x, int_list
+    return X, Q_x
+
 #---------------------------------------- Covariance ------------------------------------------------------------------
 def cov_mediane(Q: list|np.ndarray) -> np.ndarray:
     """Q : liste de N matrices de covariance (p, p), une par vecteur ou matrice (N, p, p)"""
