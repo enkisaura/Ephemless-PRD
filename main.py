@@ -54,7 +54,7 @@ if __name__ == "__main__":
     run1 = runs[0]
     run2 = runs[1]
     skydel_dt = -18
-    sample_size = 2*60 # seconds
+    sample_size = 30*60 # seconds
 
     sigma_prd = 0.7 # m
     sigma_tacho = 1e-2 # m
@@ -75,7 +75,7 @@ if __name__ == "__main__":
 
     # Compute G
     if True:
-        g_df, report = geometry_matrix.compute(obs_df, dt=sample_size, min_sv=4, on_cp=True, sv_model=False, g_norm_tolerance=100)
+        g_df, report = geometry_matrix.compute(obs_df, dt=sample_size, min_sv=4, on_cp=True, sv_model=True, g_norm_tolerance=100)
         g_df.to_csv(f"{pickle_directory}/g_df.csv")
         utils.save_dict_to_csv(report, f"{pickle_directory}/g_df_report.csv")
         # exit()

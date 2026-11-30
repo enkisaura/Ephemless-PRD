@@ -154,7 +154,7 @@ def add_sv_model(g_rover: np.ndarray, var_g_rover: np.ndarray, elapsed_time: np.
 
 
 def g_from_sv_model(g_coeff: np.ndarray, Q_g_coeff: np.ndarray, elapsed_time: np.ndarray, semi_major_axis: float) \
-        -> np.ndarray:
+        -> tuple[np.ndarray, np.ndarray]:
     c_tk, s_tk = compute_cs(elapsed_time, semi_major_axis)
 
     # Geometry matrix
@@ -167,6 +167,32 @@ def g_from_sv_model(g_coeff: np.ndarray, Q_g_coeff: np.ndarray, elapsed_time: np
         q_g_list.append(local_q_g)
     Q_g = np.stack(q_g_list)
 
+    return g, Q_g
+
+def new_g_from_sv_model(g_coeff: np.ndarray, Q_g_coeff: np.ndarray, elapsed_time: np.ndarray,
+                        semi_major_axis: float) -> tuple[np.ndarray, np.ndarray]:
+    """
+    g = c * g_coeff[:, 0:2] + s * g_coeff[:, 2:4], with (c, s) the last values of compute_cs.
+
+    :param g_coeff: (k, 4) coefficients, one row per satellite
+    :param Q_g_coeff: (4k, 4k) full covariance of vectorize(g_coeff) (columns stacked, order "F"):
+                      g_coeff[j, a] is at index j + k*a
+    :return: g (k, 2) and Q_g (2k, 2k) = Cov(vectorize(g)), g[j, d] at index j + k*d,
+             including covariances between satellites and between the two components
+    """
+    k = g_coeff.shape[0]
+    if Q_g_coeff.shape != (4 * k, 4 * k):
+        raise ValueError(f"Q_g_coeff must be (4k, 4k) = {(4 * k, 4 * k)}, got {Q_g_coeff.shape}")
+
+    c_tk, s_tk = compute_cs(elapsed_time, semi_major_axis)
+    c, s = c_tk[-1], s_tk[-1]
+
+    # g = g_coeff @ B, hence vec(g) = (B^T ⊗ I_k) vec(g_coeff) and Q_g = (B^T ⊗ I_k) Q (B ⊗ I_k)
+    B = np.array([[c, 0], [0, c], [s, 0], [0, s]])
+    g = g_coeff @ B
+
+    Q4 = Q_g_coeff.reshape(4, k, 4, k)                          # [a, j, b, l]
+    Q_g = np.einsum("ad,be,ajbl->djel", B, B, Q4).reshape(2 * k, 2 * k)
     return g, Q_g
 
 
@@ -488,23 +514,71 @@ def compute_window(prd: np.ndarray, var_prd: np.ndarray, g_rover: np.ndarray, va
         return None
 
     if sv_model:
-        raise NotImplementedError("SV model not implemented yet")
+        K = len(constellation_table)
+        geometry_matrix = np.full((K, 2), np.nan)
+        Q_geometry_matrix = np.zeros((K*2, K*2))
+        b_list = []
+        q_b_list = []
+        a_list = []
+        q_a_list = []
+        for gnss_id in np.unique(constellation_table):  # Iterate over each GNSS constellation
+            const_mask = (constellation_table == gnss_id)
+            const_prd = prd[:, const_mask]
+            Q_const_prd = var_prd[:, const_mask]
+            g_rover_extended, var_g_rover_extended = add_sv_model(g_rover, var_g_rover, elapsed_time,
+                                                                  gnss_table[gnss_id])
 
-    result = wtls_rotation(Y=prd, Q_y=var_prd, G=g_rover, Q_g=var_g_rover, T=clock_model(elapsed_time),
-                           rotation_pairs=[((0, 1), (2, 3))], a_sign=-1.0, active_linear=None, a0=None, n_grid=72,
-                           tol=1e-6, max_iterations=50, variance_factor="posterior")
+            result = wtls_rotation(Y=const_prd, Q_y=Q_const_prd, G=g_rover_extended, Q_g=var_g_rover_extended, T=clock_model(elapsed_time),
+                                   rotation_pairs=[((0, 1), (4, 5)), ((2, 3), (6, 7))], a_sign=-1.0, active_linear=None,
+                                   a0=None, n_grid=72, tol=1e-6, max_iterations=50, variance_factor="posterior")
 
-    geometry_matrix = result.phi
-    idx = result.phi_index.flatten(order="F")  # position de vectorize(phi)[m] dans res.cov, -1 si inactif
-    ok = idx >= 0
-    Q_geometry_matrix = np.zeros((idx.size, idx.size))
-    Q_geometry_matrix[np.ix_(ok, ok)] = result.cov[np.ix_(idx[ok], idx[ok])]
+            const_geometry_matrix = result.phi
+            idx = result.phi_index.flatten(order="F")  # position de vectorize(phi)[m] dans res.cov, -1 si inactif
+            ok = idx >= 0
+            const_Q_geometry_matrix = np.zeros((idx.size, idx.size))
+            const_Q_geometry_matrix[np.ix_(ok, ok)] = result.cov[np.ix_(idx[ok], idx[ok])]
 
-    angle_bias = result.a
-    Q_angle_bias = result.var_a
+            const_angle_bias = result.a
+            const_Q_angle_bias = result.var_a
 
-    clock_bias_step = result.b
-    Q_clock_bias_step = result.cov_b
+            const_clock_bias_step = result.b
+            const_Q_clock_bias_step = result.cov_b
+
+            local_G, local_Q_g = new_g_from_sv_model(const_geometry_matrix, const_Q_geometry_matrix, elapsed_time, gnss_table[gnss_id])
+
+            geometry_matrix[const_mask] = local_G
+            sats = np.flatnonzero(const_mask)
+            # indice local j + k_c*d  ->  indice global sats[j] + K*d
+            idx = (np.arange(2)[:, None] * K + sats[None, :]).ravel()
+            Q_geometry_matrix[np.ix_(idx, idx)] = local_Q_g
+
+            b_list.append(const_clock_bias_step)
+            q_b_list.append(const_Q_clock_bias_step)
+
+            a_list.append(const_angle_bias)
+            q_a_list.append(const_Q_angle_bias)
+        angle_bias = np.mean(a_list)
+        Q_angle_bias = np.sum(q_a_list) / len(q_a_list)**2
+
+        clock_bias_step = np.median(b_list, axis=0)
+        Q_clock_bias_step = utils.cov_mediane(q_b_list)
+
+    else:
+        result = wtls_rotation(Y=prd, Q_y=var_prd, G=g_rover, Q_g=var_g_rover, T=clock_model(elapsed_time),
+                               rotation_pairs=[((0, 1), (2, 3))], a_sign=-1.0, active_linear=None, a0=None, n_grid=72,
+                               tol=1e-6, max_iterations=50, variance_factor="posterior")
+
+        geometry_matrix = result.phi
+        idx = result.phi_index.flatten(order="F")  # position de vectorize(phi)[m] dans res.cov, -1 si inactif
+        ok = idx >= 0
+        Q_geometry_matrix = np.zeros((idx.size, idx.size))
+        Q_geometry_matrix[np.ix_(ok, ok)] = result.cov[np.ix_(idx[ok], idx[ok])]
+
+        angle_bias = result.a
+        Q_angle_bias = result.var_a
+
+        clock_bias_step = result.b
+        Q_clock_bias_step = result.cov_b
 
 
     return geometry_matrix, Q_geometry_matrix, angle_bias, Q_angle_bias, clock_bias_step, Q_clock_bias_step
@@ -642,7 +716,7 @@ def compute(df: pd.DataFrame, dt: float, min_sv: int = 4, on_cp: bool = True, sv
             at_epoch_baseline_np, at_epoch_Q_baseline_np = utils.old_wtls(at_epoch_sd_np, Q_at_epoch_sd_np,
                                                                           at_epoch_geometry_matrix,
                                                                           Q_at_epoch_geometry_matrix)
-            baseline_m = np.sqrt(at_epoch_baseline_np[0, 0]**2 + at_epoch_baseline_np[1, 0])
+            baseline_m = np.sqrt(at_epoch_baseline_np[0, 0]**2 + at_epoch_baseline_np[1, 0]**2)
         except:
             print("Could not compute baseline")
             at_epoch_baseline_np = np.array([[np.nan], [np.nan], [np.nan]])

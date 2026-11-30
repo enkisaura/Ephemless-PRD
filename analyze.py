@@ -12,7 +12,9 @@ def full_analysis(main_folder: str, filename: str, gt_filepath: tuple,  dt: int=
     baseline_filepath = os.path.join(main_folder, f"baseline_{filename}")
 
     # Parse
+    #baseline_df = pd.read_csv(baseline_filepath)
     baseline_df = pd.read_csv(baseline_filepath)
+    baseline_df = baseline_df.drop_duplicates(subset="time", keep="first")
     gt_df = parse.ground_truth(baseline_df, gt_filepath[0], gt_filepath[1], dt=dt)
     meas_df = pd.read_csv(data_filepath, parse_dates=["time"])
 
@@ -79,7 +81,7 @@ def print_g(df: pd.DataFrame):
 
 if __name__ == "__main__":
     main_folder = "output"
-    filename = "sv_True_600_('3ms', '10ms').csv"
+    filename = "sv_False_600_('3ms', '10ms').csv"
 
     gt_main_folder = "/home/enki/Documents/ephemless_data"
     runs = ["3ms", "10ms", "30ms"]
