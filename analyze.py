@@ -13,7 +13,7 @@ def full_analysis(main_folder: str, filename: str, gt_filepath: tuple,  dt: int=
 
     # Parse
     #baseline_df = pd.read_csv(baseline_filepath)
-    baseline_df = pd.read_csv(baseline_filepath)
+    baseline_df = pd.read_csv(data_filepath)
     baseline_df = baseline_df.drop_duplicates(subset="time", keep="first")
     gt_df = parse.ground_truth(baseline_df, gt_filepath[0], gt_filepath[1], dt=dt)
     meas_df = pd.read_csv(data_filepath, parse_dates=["time"])
@@ -21,6 +21,8 @@ def full_analysis(main_folder: str, filename: str, gt_filepath: tuple,  dt: int=
     #gt_df["baseline_m"] = 10 * gt_df["baseline_m"]
 
     print_baseline(gt_df)
+
+    print_error(gt_df)
 
     print_g(meas_df)
 
@@ -64,6 +66,38 @@ def print_baseline(df: pd.DataFrame):
     if "baseline_m_gt" in df.columns:
         plt.plot(df["time"], df["baseline_m_gt"], linestyle="--")
 
+def print_error(df: pd.DataFrame):
+    #df["baseline_error_m"] = np.abs(df["baseline_m"] - df["baseline_m_gt"])
+    df_rmse = compute_rmse(df, estimate_col="baseline_m", ground_truth_col="baseline_m_gt", bin_col="baseline_m_gt", bin=10)
+    b_fig, b_ax = plt.subplots()
+    b_ax.set_title("Baseline RMSE wrt baseline ground truth")
+    b_ax.set_xlabel("Baseline ground truth (m)")
+    b_ax.set_ylabel("Baseline RMSE (m)")
+    b_ax.set_yscale('log')
+    b_ax.plot(df_rmse["bin_start"], df_rmse["rmse"])
+
+def compute_rmse(estimate_pd:pd.DataFrame, estimate_col:str, ground_truth_col:str, bin_col:str, bin:float=10) -> pd.DataFrame:
+    """
+    Calcule le RMSE entre measurements et ground_truth par bin de dt secondes.
+
+    Args:
+        df: DataFrame avec colonnes timestamp, measurements, ground_truth
+        dt: taille des bins en secondes
+
+    Returns:
+        DataFrame avec colonnes bin_start et rmse
+    """
+    estimate_pd["bin"] = ((estimate_pd[bin_col] - estimate_pd[bin_col].min()) // bin).astype(int)
+
+    result = estimate_pd.groupby("bin").apply(
+        lambda g: np.sqrt(((g[estimate_col] - g[ground_truth_col]) ** 2).mean())
+    ).reset_index()
+
+    result.columns = ["bin", "rmse"]
+    result["bin_start"] = estimate_pd[bin_col].min() + result["bin"] * bin
+
+    return result[["bin_start", "rmse"]]
+
 
 def print_g(df: pd.DataFrame):
     plt.figure("Geometry matrix (e_x)")
@@ -81,7 +115,7 @@ def print_g(df: pd.DataFrame):
 
 if __name__ == "__main__":
     main_folder = "output"
-    filename = "sv_False_600_('3ms', '10ms').csv"
+    filename = "sv_True_120_('3ms', '10ms').csv"
 
     gt_main_folder = "/home/enki/Documents/ephemless_data"
     runs = ["3ms", "10ms", "30ms"]

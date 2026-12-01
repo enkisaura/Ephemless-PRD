@@ -51,9 +51,9 @@ if __name__ == "__main__":
         "sigma_tacho": 1e-2,  # m
         "sigma_heading": 1e-3,  # rad
         # Iterables
-        "rovers_folder_name": [("3ms", "10ms")],
-        "sample_size": [25*60], # seconds
-        "sv_model": [True],
+        "rovers_folder_name": [("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms")],
+        "sample_size": [1*60, 2*60, 3*60, 1*60, 2*60, 3*60], # seconds
+        "sv_model": [False, False, False, True, True, True],
     }
 
     server_compute(compute_param)
