@@ -36,13 +36,29 @@ def server_compute(compute_param:dict):
 
 
 if __name__ == "__main__":
-    compute_param = {
+    server_compute_param = {
         # Filepaths
         # TODO Change ca |
         # TODO           v
-        "input_folder": "/home/enki/Documents/ephemless_data", # TODO <- Juste là
+        "input_folder": "/mnt/racine/mnt/zfs/fastdata/workspace/enki/data_enki", # TODO <- Juste là
         # TODO                                   ^
         # TODO Fait un effort... c'est juste ici |
+        "output_folder": "output",
+        # Main params
+        "skydel_dt": -18, # s
+        # Standard deviation
+        "sigma_prd": 0.7,  # m
+        "sigma_tacho": 1e-2,  # m
+        "sigma_heading": 1e-3,  # rad
+        # Iterables
+        "rovers_folder_name": [("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms"), ("3ms", "10ms")],
+        "sample_size": [5*60, 10*60, 15*60, 20*60, 25*60, 30*60, 35*60, 40*60], # seconds
+        "sv_model": [True, True, True, True, True, True, True, True],
+    }
+
+    custom_compute_param = {
+        # Filepaths
+        "input_folder": "/home/enki/Documents/ephemless_data",
         "output_folder": "output",
         # Main params
         "skydel_dt": -18, # s
@@ -56,5 +72,5 @@ if __name__ == "__main__":
         "sv_model": [False, False, False, True, True, True],
     }
 
-    server_compute(compute_param)
+    server_compute(server_compute_param)
 
